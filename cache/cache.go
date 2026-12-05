@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // ErrKeyNotFound is returned when a cache key cannot be found.
@@ -89,6 +90,10 @@ func (fc *FilesystemCache) Get(key string) (ReadAtReadCloser, io.WriteCloser, So
 	filename := filepath.Join(fc.directory, DirObjects, fc.Filenamer(key))
 	f, err := os.Open(filename)
 	if err == nil {
+		// the mtime is the last-use time (atime is unreliable on noatime
+		// mounts); failing to record it must not fail the hit
+		now := time.Now()
+		_ = os.Chtimes(filename, now, now)
 		return f, nil, SourceDisk, nil
 	}
 

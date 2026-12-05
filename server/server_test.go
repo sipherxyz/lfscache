@@ -7,6 +7,7 @@ import (
 	"io/ioutil"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -267,5 +268,50 @@ func TestCIDRAllowlist(t *testing.T) {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 		assert.Equal(t, c.code, w.Code, "%s / %q", c.remote, c.forwarded)
+	}
+}
+
+// TestBatchHrefUsesForwardedPrefix checks that download hrefs start with the
+// path prefix a front proxy serves the cache under.
+func TestBatchHrefUsesForwardedPrefix(t *testing.T) {
+	ts := upstreamWithMissing(t)
+	defer ts.Close()
+
+	dir, err := ioutil.TempDir("", "")
+	require.NoError(t, err)
+	defer os.RemoveAll(dir)
+
+	readWrite, err := New(log.NewNopLogger(), ts.URL, dir)
+	require.NoError(t, err)
+	readOnly, err := NewReadOnly(log.NewNopLogger(), ts.URL, dir, "x-access-token", func() (string, error) { return "pat", nil })
+	require.NoError(t, err)
+
+	cases := []struct {
+		prefix, path string
+	}{
+		{"/org/repo/", "/org/repo/_lfs_cache/1111111"},
+		{"/org/repo", "/org/repo/_lfs_cache/1111111"},
+		{"", "/_lfs_cache/1111111"},
+		{"evil.example", "/_lfs_cache/1111111"},
+	}
+	for name, s := range map[string]*Server{"read-write": readWrite, "read-only": readOnly} {
+		for _, c := range cases {
+			req := httptest.NewRequest("POST", ts.URL+"/objects/batch", batchJSON("download"))
+			if c.prefix != "" {
+				req.Header.Set("X-Forwarded-Prefix", c.prefix)
+			}
+			w := httptest.NewRecorder()
+			s.Handle().ServeHTTP(w, req)
+
+			var br BatchResponse
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&br))
+			require.Len(t, br.Objects, 2)
+			require.Contains(t, br.Objects[0].Actions, "download")
+
+			href, err := url.Parse(br.Objects[0].Actions["download"].Href)
+			require.NoError(t, err)
+			assert.Equal(t, req.Host, href.Host, "%s / %q", name, c.prefix)
+			assert.Equal(t, c.path, href.Path, "%s / %q", name, c.prefix)
+		}
 	}
 }

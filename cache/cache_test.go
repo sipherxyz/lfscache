@@ -163,3 +163,34 @@ func TestRefetchWhileClosing(t *testing.T) {
 	oldReader.Close()
 	require.NoError(t, <-doneErr)
 }
+
+// TestGetDiskHitUpdatesModTime checks that a disk hit records the last-use
+// time in the mtime, which also works on a noatime mount.
+func TestGetDiskHitUpdatesModTime(t *testing.T) {
+	dir, err := ioutil.TempDir("", "")
+	require.NoError(t, err)
+	defer os.RemoveAll(dir)
+
+	fc, err := NewFilesystemCache(dir)
+	require.NoError(t, err)
+
+	r, w, _, err := fc.Get("dddd4444")
+	require.NoError(t, err)
+	_, err = w.Write([]byte("data"))
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+	require.NoError(t, fc.Done("dddd4444", nil))
+
+	filename := filepath.Join(dir, DirObjects, DefaultFilenamer("dddd4444"))
+	old := time.Now().Add(-48 * time.Hour)
+	require.NoError(t, os.Chtimes(filename, old, old))
+
+	r, _, source, err := fc.Get("dddd4444")
+	require.NoError(t, err)
+	defer r.Close()
+	require.Equal(t, SourceDisk, source)
+
+	info, err := os.Stat(filename)
+	require.NoError(t, err)
+	assert.WithinDuration(t, time.Now(), info.ModTime(), time.Minute)
+}

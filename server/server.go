@@ -108,8 +108,9 @@ type contextKey string
 var contextKeyOriginalHost = contextKey("original-host")
 
 type originalHost struct {
-	http bool
-	host string
+	http   bool
+	host   string
+	prefix string // path a front proxy serves us under, without trailing "/"
 }
 
 func DefaultObjectBatchActionURLRewriter(href *url.URL) *url.URL {
@@ -243,9 +244,14 @@ func (s *Server) Handle() http.Handler {
 
 func (s *Server) proxy() *httputil.ReverseProxy {
 	director := func(req *http.Request) {
+		prefix := req.Header.Get("X-Forwarded-Prefix")
+		if !strings.HasPrefix(prefix, "/") {
+			prefix = ""
+		}
 		outreq := req.WithContext(context.WithValue(req.Context(), contextKeyOriginalHost, &originalHost{
-			http: req.TLS == nil && requestUsesHTTP(req),
-			host: req.Host,
+			http:   req.TLS == nil && requestUsesHTTP(req),
+			host:   req.Host,
+			prefix: strings.TrimRight(prefix, "/"),
 		}))
 		*req = *outreq
 
@@ -324,7 +330,7 @@ func (s *Server) batch() *httputil.ReverseProxy {
 					href := s.ObjectBatchActionURLRewriter(&url.URL{
 						Scheme: scheme,
 						Host:   host.host,
-						Path:   ContentCachePathPrefix + object.OID,
+						Path:   host.prefix + ContentCachePathPrefix + object.OID,
 					})
 					query := href.Query()
 					query.Set("token", token)
@@ -352,7 +358,7 @@ func (s *Server) batch() *httputil.ReverseProxy {
 				action.Href = s.ObjectBatchActionURLRewriter(&url.URL{
 					Scheme: scheme,
 					Host:   host.host,
-					Path:   ContentCachePathPrefix + object.OID,
+					Path:   host.prefix + ContentCachePathPrefix + object.OID,
 				}).String()
 
 				mac := hmac.New(sha256.New, s.hmacKey[:])
