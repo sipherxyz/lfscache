@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/ioutil"
@@ -9,8 +10,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/stretchr/testify/assert"
@@ -314,4 +317,54 @@ func TestBatchHrefUsesForwardedPrefix(t *testing.T) {
 			assert.Equal(t, c.path, href.Path, "%s / %q", name, c.prefix)
 		}
 	}
+}
+
+// TestDownloadSignature checks that a signed download works for its own object
+// only, and only until it expires.
+func TestDownloadSignature(t *testing.T) {
+	ts, s, dir, err := server()
+	defer os.RemoveAll(dir)
+	defer ts.Close()
+	require.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	s.Handle().ServeHTTP(w, httptest.NewRequest("POST", ts.URL+"/objects/batch", batchJSON("download")))
+
+	var br BatchResponse
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&br))
+	action := br.Objects[0].Actions["download"]
+	require.NotNil(t, action.ExpiresAt)
+	assert.WithinDuration(t, time.Now().Add(downloadTokenTTL), *action.ExpiresAt, time.Minute)
+	assert.Equal(t, int(downloadTokenTTL/time.Second), action.ExpiresIn)
+
+	get := func(path string, header map[string]string) int {
+		req := httptest.NewRequest("GET", path, nil)
+		for k, v := range header {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		s.Handle().ServeHTTP(w, req)
+		return w.Code
+	}
+	with := func(key, value string, resign bool) map[string]string {
+		h := map[string]string{}
+		for k, v := range action.Header {
+			h[k] = v
+		}
+		h[key] = value
+		if resign {
+			h[SignatureHeader] = hex.EncodeToString(s.sign("1111111", func(k string) string { return h[k] }))
+		}
+		return h
+	}
+
+	assert.Equal(t, http.StatusOK, get(action.Href, action.Header), "own object")
+	assert.Equal(t, http.StatusBadRequest, get(strings.Replace(action.Href, "1111111", "2222222", 1), action.Header), "other object")
+
+	later := strconv.FormatInt(time.Now().Add(24*time.Hour).Unix(), 10)
+	assert.Equal(t, http.StatusBadRequest, get(action.Href, with(ExpiresHeader, later, false)), "changed expiry")
+	assert.Equal(t, http.StatusBadRequest, get(action.Href, with(ExpiresHeader, "", false)), "no expiry")
+
+	past := strconv.FormatInt(time.Now().Add(-time.Second).Unix(), 10)
+	assert.Equal(t, http.StatusBadRequest, get(action.Href, with(ExpiresHeader, past, true)), "expired")
 }
