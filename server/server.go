@@ -95,8 +95,11 @@ const (
 	// SizeHeader is the size of the content to be downloaded.
 	SizeHeader = "X-Lfs-Cache-Size"
 
+	// ExpiresHeader is the Unix time after which a signed download is refused.
+	ExpiresHeader = "X-Lfs-Cache-Expires"
+
 	// SignatureHeader is a signature used to prove the server is the author of
-	// additional headers.
+	// additional headers and of the object they are for.
 	SignatureHeader = "X-Lfs-Signature"
 
 	// ContentCachePathPrefix is the path prefix for cached content delivery.
@@ -361,12 +364,14 @@ func (s *Server) batch() *httputil.ReverseProxy {
 					Path:   host.prefix + ContentCachePathPrefix + object.OID,
 				}).String()
 
-				mac := hmac.New(sha256.New, s.hmacKey[:])
-				mac.Write([]byte(action.Header[UpstreamHeaderList]))
-				mac.Write([]byte(action.Header[OriginalHrefHeader]))
-				mac.Write([]byte(action.Header[SizeHeader]))
+				expiresAt := signatureExpiry(action, time.Now().UTC())
+				action.Header[ExpiresHeader] = strconv.FormatInt(expiresAt.Unix(), 10)
+				action.ExpiresIn = int(math.Ceil(time.Until(expiresAt).Seconds()))
+				action.ExpiresAt = &expiresAt
 
-				action.Header[SignatureHeader] = hex.EncodeToString(mac.Sum(nil))
+				action.Header[SignatureHeader] = hex.EncodeToString(s.sign(object.OID, func(key string) string {
+					return action.Header[key]
+				}))
 			}
 		}
 
@@ -468,6 +473,38 @@ func (s *Server) batchResponse(br *BatchResponse, compress bool, r *http.Respons
 	return nil
 }
 
+// signatureExpiry is the end of our own TTL, or the upstream's expiry when that
+// comes first: the client must ask again before the upstream link is dead.
+func signatureExpiry(action *BatchObjectActionResponse, now time.Time) time.Time {
+	expiresAt := now.Add(downloadTokenTTL)
+	if in := time.Duration(action.ExpiresIn) * time.Second; in > 0 && in < downloadTokenTTL {
+		expiresAt = now.Add(in)
+	}
+	if action.ExpiresAt != nil && action.ExpiresAt.Before(expiresAt) {
+		expiresAt = *action.ExpiresAt
+	}
+
+	return expiresAt.Truncate(time.Second)
+}
+
+// sign authenticates a download of oid. The values are separated so that bytes
+// cannot move from one value to the next.
+func (s *Server) sign(oid string, header func(string) string) []byte {
+	mac := hmac.New(sha256.New, s.hmacKey[:])
+	for _, value := range []string{
+		oid,
+		header(UpstreamHeaderList),
+		header(OriginalHrefHeader),
+		header(SizeHeader),
+		header(ExpiresHeader),
+	} {
+		mac.Write([]byte(value))
+		mac.Write([]byte{0})
+	}
+
+	return mac.Sum(nil)
+}
+
 func (s *Server) nocache() *httputil.ReverseProxy {
 	director := func(req *http.Request) {
 		addr, _, header, err := s.parseHeaders(req)
@@ -541,13 +578,13 @@ func (s *Server) parseHeaders(r *http.Request) (url string, size int, header htt
 		return "", 0, nil, err
 	}
 
-	mac := hmac.New(sha256.New, s.hmacKey[:])
-	mac.Write([]byte(r.Header.Get(UpstreamHeaderList)))
-	mac.Write([]byte(r.Header.Get(OriginalHrefHeader)))
-	mac.Write([]byte(r.Header.Get(SizeHeader)))
-
-	if !hmac.Equal(mac.Sum(nil), signature) {
+	if !hmac.Equal(s.sign(path.Base(r.URL.Path), r.Header.Get), signature) {
 		return "", 0, nil, errors.New("invalid signature")
+	}
+
+	expires, err := strconv.ParseInt(r.Header.Get(ExpiresHeader), 10, 64)
+	if err != nil || time.Now().Unix() > expires {
+		return "", 0, nil, errors.New("signature expired")
 	}
 
 	header = make(http.Header)
