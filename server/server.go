@@ -364,9 +364,9 @@ func (s *Server) batch() *httputil.ReverseProxy {
 					Path:   host.prefix + ContentCachePathPrefix + object.OID,
 				}).String()
 
-				expiresAt := time.Now().UTC().Add(downloadTokenTTL).Truncate(time.Second)
+				expiresAt := signatureExpiry(action, time.Now().UTC())
 				action.Header[ExpiresHeader] = strconv.FormatInt(expiresAt.Unix(), 10)
-				action.ExpiresIn = int(downloadTokenTTL / time.Second)
+				action.ExpiresIn = int(math.Ceil(time.Until(expiresAt).Seconds()))
 				action.ExpiresAt = &expiresAt
 
 				action.Header[SignatureHeader] = hex.EncodeToString(s.sign(object.OID, func(key string) string {
@@ -471,6 +471,20 @@ func (s *Server) batchResponse(br *BatchResponse, compress bool, r *http.Respons
 	r.Header.Set("Content-Length", strconv.Itoa(buf.Len()))
 
 	return nil
+}
+
+// signatureExpiry is the end of our own TTL, or the upstream's expiry when that
+// comes first: the client must ask again before the upstream link is dead.
+func signatureExpiry(action *BatchObjectActionResponse, now time.Time) time.Time {
+	expiresAt := now.Add(downloadTokenTTL)
+	if in := time.Duration(action.ExpiresIn) * time.Second; in > 0 && in < downloadTokenTTL {
+		expiresAt = now.Add(in)
+	}
+	if action.ExpiresAt != nil && action.ExpiresAt.Before(expiresAt) {
+		expiresAt = *action.ExpiresAt
+	}
+
+	return expiresAt.Truncate(time.Second)
 }
 
 // sign authenticates a download of oid. The values are separated so that bytes

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -335,7 +336,7 @@ func TestDownloadSignature(t *testing.T) {
 	action := br.Objects[0].Actions["download"]
 	require.NotNil(t, action.ExpiresAt)
 	assert.WithinDuration(t, time.Now().Add(downloadTokenTTL), *action.ExpiresAt, time.Minute)
-	assert.Equal(t, int(downloadTokenTTL/time.Second), action.ExpiresIn)
+	assert.InDelta(t, downloadTokenTTL.Seconds(), action.ExpiresIn, 2)
 
 	get := func(path string, header map[string]string) int {
 		req := httptest.NewRequest("GET", path, nil)
@@ -359,7 +360,17 @@ func TestDownloadSignature(t *testing.T) {
 	}
 
 	assert.Equal(t, http.StatusOK, get(action.Href, action.Header), "own object")
+	// the other object is already cached: the case that must never be served
+	cached := filepath.Join(dir, "objects", "22", "22")
+	require.NoError(t, os.MkdirAll(cached, 0700))
+	require.NoError(t, ioutil.WriteFile(filepath.Join(cached, "2222222"), []byte("other"), 0600))
 	assert.Equal(t, http.StatusBadRequest, get(strings.Replace(action.Href, "1111111", "2222222", 1), action.Header), "other object")
+
+	// the last digit of the size moves to the front of the expiry
+	size, expiry := action.Header[SizeHeader], action.Header[ExpiresHeader]
+	shifted := with(SizeHeader, size[:len(size)-1], false)
+	shifted[ExpiresHeader] = size[len(size)-1:] + expiry
+	assert.Equal(t, http.StatusBadRequest, get(action.Href, shifted), "shifted bytes")
 
 	later := strconv.FormatInt(time.Now().Add(24*time.Hour).Unix(), 10)
 	assert.Equal(t, http.StatusBadRequest, get(action.Href, with(ExpiresHeader, later, false)), "changed expiry")
@@ -367,4 +378,14 @@ func TestDownloadSignature(t *testing.T) {
 
 	past := strconv.FormatInt(time.Now().Add(-time.Second).Unix(), 10)
 	assert.Equal(t, http.StatusBadRequest, get(action.Href, with(ExpiresHeader, past, true)), "expired")
+}
+
+func TestSignatureExpiryNeverOutlivesUpstream(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	soon, late := now.Add(5*time.Minute), now.Add(24*time.Hour)
+
+	assert.Equal(t, now.Add(downloadTokenTTL), signatureExpiry(&BatchObjectActionResponse{}, now))
+	assert.Equal(t, now.Add(downloadTokenTTL), signatureExpiry(&BatchObjectActionResponse{ExpiresIn: 86400, ExpiresAt: &late}, now))
+	assert.Equal(t, now.Add(10*time.Minute), signatureExpiry(&BatchObjectActionResponse{ExpiresIn: 600}, now))
+	assert.Equal(t, soon, signatureExpiry(&BatchObjectActionResponse{ExpiresIn: 600, ExpiresAt: &soon}, now))
 }
