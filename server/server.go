@@ -7,6 +7,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -120,6 +121,10 @@ func DefaultObjectBatchActionURLRewriter(href *url.URL) *url.URL {
 	return href
 }
 
+// maxIdleConnsPerHost is the number of upstream connections kept open for the
+// next object downloads.
+const maxIdleConnsPerHost = 128
+
 // DefaultFetchIdleTimeout is the default Server.FetchIdleTimeout.
 const DefaultFetchIdleTimeout = 60 * time.Second
 
@@ -199,7 +204,16 @@ func newServer(logger log.Logger, upstream, directory string, cacheEnabled bool)
 					Timeout:   30 * time.Second,
 					KeepAlive: 30 * time.Second,
 				}).Dial,
-				ForceAttemptHTTP2:     true,
+				// Object downloads use HTTP/1.1, one connection for each
+				// download. HTTP/2 puts all downloads from a host on one TCP
+				// connection, and the speed of one connection to the object
+				// storage is limited. A non-nil, empty TLSNextProto keeps
+				// HTTP/2 off.
+				TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+				// Keep the connections of parallel downloads for the next
+				// objects (the default is 2 for each host).
+				MaxIdleConnsPerHost:   maxIdleConnsPerHost,
+				IdleConnTimeout:       90 * time.Second,
 				TLSHandshakeTimeout:   10 * time.Second,
 				ResponseHeaderTimeout: 10 * time.Second,
 				ExpectContinueTimeout: 1 * time.Second,
